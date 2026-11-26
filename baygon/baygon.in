@@ -1,0 +1,2 @@
+# The one direct requirement of the `baygon` stage (../Containerfile).
+baygon==0.10.0

@@ -1,0 +1,112 @@
+# Builds image-prog on every push and pull request, checks its tools, and on
+# main publishes ghcr.io/heig-tin-info/image-prog:<VERSION> and :latest.
+# The run summary gives the line to paste in Quiz (course, Images tab):
+#   ghcr.io/heig-tin-info/image-prog:<VERSION>@sha256:<digest>
+# A published version is never overwritten: change the image, bump VERSION.
+name: publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/heig-tin-info/image-prog
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version
+        id: v
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be x.y.z, not '$v'"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          sbom: false
+          tags: image-prog:test
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            REVISION=${{ github.sha }}
+      - name: Check the tools and the base's contract keys
+        run: |
+          docker run --rm --network none --entrypoint sh image-prog:test -c '
+            set -e
+            baygon --version | grep -F 0.10.
+            clang --version | head -1
+            clang-format --version
+            gcc --version | head -1
+            gdb --version | head -1
+            make --version | head -1
+            pytest --version
+            test "$(id -u):$(id -g)" = 1000:1000
+            test -x /usr/local/lib/quiz-base/check'
+          base=$(sed -n 's/^FROM \(ghcr.io\/heig-tin-info\/quiz-base[^ ]*\).*/\1/p' Containerfile)
+          docker pull -q "$base" >/dev/null
+          for key in .Config.User .Config.Entrypoint .Config.Cmd; do
+            a=$(docker image inspect --format "{{json $key}}" "$base")
+            b=$(docker image inspect --format "{{json $key}}" image-prog:test)
+            [ "$a" = "$b" ] || { echo "$key differs from quiz-base: $b, not $a"; exit 1; }
+          done
+          echo "User, Entrypoint and Cmd are quiz-base's"
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to overwrite a published version
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          if docker manifest inspect "$IMAGE:${{ steps.v.outputs.version }}" >/dev/null 2>&1; then
+            echo "$IMAGE:${{ steps.v.outputs.version }} is already published: bump VERSION to publish a change"
+            echo "skip=1" >> "$GITHUB_ENV"
+          fi
+      - name: Push
+        id: push
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && env.skip != '1'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.v.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            REVISION=${{ github.sha }}
+      - name: Summary
+        if: steps.push.outputs.digest != ''
+        run: |
+          {
+            echo "### Published"
+            echo
+            echo "Paste this reference in Quiz (course → Images → Add):"
+            echo
+            echo '```'
+            echo "$IMAGE:${{ steps.v.outputs.version }}@${{ steps.push.outputs.digest }}"
+            echo '```'
+            echo
+            echo "The package must be public (GitHub: Packages → image-prog → Package settings → Change visibility)."
+          } >> "$GITHUB_STEP_SUMMARY"
